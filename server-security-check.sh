@@ -2,6 +2,9 @@
 #
 # server-security-check.sh —— Linux 服务器安全体检脚本（中文报告）
 #
+# 版本：1.1.0
+# 日期：2026-12-22
+#
 # 支持系统：Debian 11/12/13，Ubuntu 20.04/22.04/24.04/26.04
 #           （RHEL/Rocky/Alma/CentOS 可运行，部分检查项会跳过）
 # 检查内容：端口与防火墙、SSH 登录、系统漏洞与补丁、入侵痕迹与攻击记录、账户与系统加固
@@ -13,6 +16,7 @@
 #   -w, --web-dir DIR   额外扫描的网站目录，可重复使用
 #       --offline       不联网刷新软件源索引，只用本机已有索引
 #   -q, --quiet         终端只显示结论和报告路径
+#   -v, --version       显示版本号和日期
 #   -h, --help          显示帮助
 #
 # 退出码：0=无中危及以上问题  1=有中危问题  2=有高危或严重问题  3=脚本无法运行
@@ -27,7 +31,8 @@ export LC_ALL=C
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 
-VERSION="1.0.0"
+VERSION="1.1.0"
+VERSION_DATE="2026-12-22"    # 脚本发布日期
 RULES_DATE="2026-12-22"      # 内置漏洞规则与系统支持期限的更新日期
 OUT_DIR="."
 DAYS=7
@@ -35,7 +40,22 @@ OFFLINE=0
 QUIET=0
 WEB_DIRS=()
 
-usage() { sed -n '3,22p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() {   # 不读取 $0，这样通过 curl 管道执行时也能显示
+  cat <<'EOF'
+server-security-check.sh —— Linux 服务器安全体检脚本（中文报告）
+
+用法：  sudo bash server-security-check.sh [选项]
+        curl -fsSL 脚本地址 | sudo bash -s -- [选项]
+
+  -o, --output DIR    报告保存目录（默认：当前目录）
+  -d, --days N        分析最近 N 天的登录日志（默认：7）
+  -w, --web-dir DIR   额外扫描的网站目录，可重复使用
+      --offline       不联网刷新软件源索引，只用本机已有索引
+  -q, --quiet         终端只显示结论和报告路径
+  -v, --version       显示版本号和日期
+  -h, --help          显示帮助
+EOF
+}
 die()   { printf '错误：%s\n' "$*" >&2; exit 3; }
 
 while [ $# -gt 0 ]; do
@@ -45,6 +65,7 @@ while [ $# -gt 0 ]; do
     -w|--web-dir) [ $# -ge 2 ] || die "$1 需要一个参数"; WEB_DIRS+=("$2"); shift 2 ;;
     --offline)    OFFLINE=1; shift ;;
     -q|--quiet)   QUIET=1; shift ;;
+    -v|--version) echo "server-security-check.sh $VERSION（$VERSION_DATE）"; exit 0 ;;
     -h|--help)    usage; exit 0 ;;
     *)            die "未知选项：$1（使用 --help 查看帮助）" ;;
   esac
@@ -52,7 +73,7 @@ done
 
 [[ $DAYS =~ ^[1-9][0-9]{0,3}$ ]] || die "--days 必须是 1 到 9999 的整数"
 [ "$(uname -s)" = Linux ]        || die "只支持 Linux 系统"
-[ "$(id -u)" -eq 0 ]             || die "需要 root 权限，请使用：sudo bash $0"
+[ "$(id -u)" -eq 0 ]             || die "需要 root 权限，请在 bash 前加上 sudo"
 mkdir -p "$OUT_DIR" 2>/dev/null && [ -w "$OUT_DIR" ] || die "报告目录不可写：$OUT_DIR"
 OUT_DIR=$(cd "$OUT_DIR" && pwd)
 
@@ -962,7 +983,7 @@ write_txt() {
   fi
   echo
   echo "说明：$NOTE"
-  echo "漏洞规则日期：$RULES_DATE；脚本版本：$VERSION"
+  echo "漏洞规则日期：$RULES_DATE；脚本版本：$VERSION（$VERSION_DATE）"
 }
 
 write_details() {
@@ -1027,7 +1048,7 @@ EOF
   fi
   echo "<h2>详细数据</h2>"
   for i in "${!S_TITLE[@]}"; do echo "<details><summary>$(h "${S_TITLE[$i]}")</summary><pre>$(h "${S_BODY[$i]}")</pre></details>"; done
-  echo "<h2>说明</h2><div class=\"meta\">$NOTE<br>漏洞规则日期：$RULES_DATE；脚本版本：$VERSION</div></main></body></html>"
+  echo "<h2>说明</h2><div class=\"meta\">$NOTE<br>漏洞规则日期：$RULES_DATE；脚本版本：$VERSION（$VERSION_DATE）</div></main></body></html>"
 }
 
 colorize() {
@@ -1039,7 +1060,10 @@ colorize() {
 
 # ───────────────────────── 主流程 ─────────────────────────
 
-[ "$QUIET" -eq 1 ] || echo "服务器安全检查开始：$HOST（$OS_NAME）" >&2
+# 放在函数中、最后一行才调用：下载中断时不会执行到一半；
+# 标准输入改为 /dev/null：通过管道执行时，子命令不会误读脚本内容
+main() {
+[ "$QUIET" -eq 1 ] || echo "服务器安全检查 v$VERSION（$VERSION_DATE）开始：$HOST（$OS_NAME）" >&2
 step "检查 SSH 登录安全";       check_ssh_config; check_bruteforce_guard; check_ssh_keys
 step "检查端口与防火墙";        check_firewall; check_ports
 step "检查系统漏洞与补丁";      check_eol
@@ -1074,3 +1098,6 @@ echo "报告包含服务器敏感信息，请勿公开分享。"
 [ "$OVERALL" -ge 3 ] && exit 2
 [ "$OVERALL" -eq 2 ] && exit 1
 exit 0
+}
+
+main </dev/null
