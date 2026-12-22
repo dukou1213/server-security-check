@@ -2,7 +2,7 @@
 #
 # server-security-check.sh —— Linux 服务器安全体检脚本（中文报告）
 #
-# 版本：1.1.0
+# 版本：1.2.0
 # 日期：2026-12-22
 #
 # 支持系统：Debian 11/12/13，Ubuntu 20.04/22.04/24.04/26.04
@@ -31,7 +31,7 @@ export LC_ALL=C
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 VERSION_DATE="2026-12-22"    # 脚本发布日期
 RULES_DATE="2026-12-22"      # 内置漏洞规则与系统支持期限的更新日期
 OUT_DIR="."
@@ -661,12 +661,44 @@ check_ssh_attack() {
   } | section "SSH 攻击统计（最近 $DAYS 天）"
 
   {
-    awk -F '\t' '$1=="A"{k=$5 "\t" $2 "\t" $4; c[k]++; l[k]=$3} END{for(k in c) print l[k] "\t" k "\t" c[k]}' "$TMP/ev" | sort -r |
-      awk -F '\t' '{printf "%-20s 用户 %-14s 来源 %-28s 方式 %-10s 共 %s 次\n", $1, $2, $3, $4, $5}' | limit 40
+    awk -F '\t' '$1=="A"{printf "%-20s 用户 %-14s 来源 %-28s 方式 %s\n", $3, $5, $2, $4}' "$TMP/ev" | tac | limit 50
   } > "$TMP/acc"
   [ -s "$TMP/acc" ] || echo "没有成功登录记录" > "$TMP/acc"
-  section "成功登录记录（最近 $DAYS 天，请确认都是本人操作）" < "$TMP/acc"
+  section "SSH 成功登录明细（最近 $DAYS 天，按时间倒序）" < "$TMP/acc"
 }
+
+# 汇总成功登录过的 IP，写入 $TMP/logins：
+# IP 次数 用户 方式 最早 最近 失败次数 是否在线（制表符分隔，最近登录的排在前面）
+LOGIN_IPS=0; LOGIN_SRC="SSH 日志"; LOGIN_MAX=30
+check_logins() {
+  touch "$TMP/ev" "$TMP/est" "$TMP/fail_ip"
+  awk -F '\t' '$1=="A"{print $2 "\t" $5 "\t" $4 "\t" $3}' "$TMP/ev" > "$TMP/ok_ip"
+  if [ ! -s "$TMP/ok_ip" ] && has last; then
+    # SSH 日志中没有记录时，改用系统登录记录（wtmp）；last 按时间倒序输出，用 tac 转为正序
+    LOGIN_SRC="系统登录记录（last）"
+    last -i -w -F -s "-${DAYS}days" 2>/dev/null |
+      awk '$3 ~ /^[0-9a-fA-F]*[.:][0-9a-fA-F.:]+$/ && $3!="0.0.0.0" && $1!="reboot" {print $3 "\t" $1 "\t未知\t" $8 " " $5 " " $6 " " $7}' |
+      tac > "$TMP/ok_ip"
+  fi
+  awk -F '\t' '
+    FILENAME==ARGV[1] {fail[$2]=$1; next}
+    FILENAME==ARGV[2] {if ($3 ~ /^sshd/) on[$1]=1; next}
+    { ip=$1; c[ip]++; if (!(ip in first)) first[ip]=$4; last[ip]=$4; ord[ip]=FNR
+      if (!u[ip,$2]++) us[ip]=us[ip] (us[ip]==""?"":",") $2
+      if (!m[ip,$3]++) ms[ip]=ms[ip] (ms[ip]==""?"":",") $3 }
+    END {for (ip in c) print ord[ip] "\t" ip "\t" c[ip] "\t" us[ip] "\t" ms[ip] "\t" first[ip] "\t" last[ip] "\t" fail[ip]+0 "\t" (on[ip]?1:0)}
+  ' "$TMP/fail_ip" "$TMP/est" "$TMP/ok_ip" | sort -rn | cut -f2- > "$TMP/logins"
+  LOGIN_IPS=$(wc -l < "$TMP/logins")
+}
+
+login_note() {   # login_note IP 失败次数 是否在线
+  local n="公网"
+  [[ $1 =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|127\.|169\.254\.|[fF][cCdD]|[fF][eE]80|::1$) ]] && n="内网"
+  [ "$3" = 1 ] && n="$n，当前在线"
+  [ "$2" -gt 0 ] && n="$n，另有 $2 次失败"
+  echo "$n"
+}
+LOGIN_HINT="请逐个确认是否为本人或同事的 IP。有不认识的 IP 时，立即更换密码和密钥，并按入侵排查。"
 
 # 命中恶意命令特征的行。只匹配“下载后直接执行”“反弹连接”“从临时目录启动”等典型写法
 BAD_CMD='(curl|wget)[^|;&]*\|[[:space:]]*(sudo[[:space:]]+)?(/bin/|/usr/bin/)?(ba|da|z)?sh([[:space:]]|$)|/dev/(tcp|udp)/[^[:space:]]+/[0-9]|base64[[:space:]]+(-d|-D|--decode)[^|]*\|[[:space:]]*(ba|da)?sh|(^|[[:space:]])(nc|ncat)[[:space:]][^#]*-e[[:space:]]|stratum\+(tcp|ssl)'
@@ -943,7 +975,7 @@ summarize() {
 NOTE="本报告基于自动检查，不能保证发现所有问题。如果攻击者已取得 root 权限，系统命令和日志都可能被篡改，此时应从外部（快照、救援模式）排查。脚本看不到云厂商安全组，端口是否真正暴露请从外网另行验证。"
 
 write_txt() {
-  local l i n=0 c
+  local l i n=0 c ip cnt users methods first last fails online
   echo "════════════════════════════════════════════════════════════"
   echo "                    服务器安全检查报告"
   echo "════════════════════════════════════════════════════════════"
@@ -960,6 +992,20 @@ write_txt() {
   echo "  是否已被入侵：$Q_HACKED"
   echo
   for c in "${CATS[@]}"; do l=$(cat_level "$c"); echo "  [${LEVEL_NAME[$l]}] $c"; done
+  echo
+  echo "──────────── 最近成功登录的 IP（$DAYS 天内，共 $LOGIN_IPS 个）────────────"
+  echo
+  if [ "$LOGIN_IPS" -eq 0 ]; then echo "  没有找到成功登录记录。"
+  else
+    while IFS=$'\t' read -r ip cnt users methods first last fails online; do
+      echo "  $ip（$(login_note "$ip" "$fails" "$online")）"
+      echo "      最近登录：$last   最早：$first   共 $cnt 次"
+      echo "      用户：$users   方式：$methods"
+    done < <(head -n "$LOGIN_MAX" "$TMP/logins")
+    [ "$LOGIN_IPS" -gt "$LOGIN_MAX" ] && echo "  ……仅显示最近的 $LOGIN_MAX 个 IP"
+    echo
+    echo "  数据来源：$LOGIN_SRC。$LOGIN_HINT"
+  fi
   echo
   echo "──────────────────── 需要处理的问题 ────────────────────"
   for l in 4 3 2 1; do
@@ -998,7 +1044,7 @@ write_details() {
 h() { printf '%s' "$1" | esc; }
 
 write_html() {
-  local l i c
+  local l i c ip cnt users methods first last fails online
   cat <<'EOF'
 <!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1012,6 +1058,7 @@ main{max-width:980px;margin:0 auto;padding:32px 20px 64px}h1{font-size:26px;marg
 dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 16px;margin:0}dt{color:var(--sub)}dd{margin:0;font-weight:600}
 .tag{display:inline-block;background:var(--c);color:#fff;border-radius:4px;padding:0 8px;font-size:13px;line-height:22px;white-space:nowrap}
 table{width:100%;border-collapse:collapse}td{padding:8px 0;border-top:1px solid var(--line)}tr:first-child td{border-top:0}td:last-child{text-align:right}
+.scroll{overflow-x:auto}.login th{text-align:left;color:var(--sub);font-size:13px;font-weight:400;padding-bottom:6px}.login th,.login td{padding-right:16px;white-space:nowrap}.login td:last-child{text-align:left}
 .item h3{font-size:16px;margin:0 0 8px;overflow-wrap:anywhere}.item h3 .tag{margin-right:8px}.item small{color:var(--sub);font-weight:400;margin-left:6px}
 .item p{margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}.item p b{display:block;color:var(--sub);font-size:13px}
 ul{margin:0;padding-left:20px}li{overflow-wrap:anywhere}li span{color:var(--sub)}
@@ -1027,7 +1074,18 @@ EOF
   echo "</div><dl><dt>是否遭到攻击</dt><dd>$(h "$Q_ATTACK")</dd><dt>是否已被入侵</dt><dd>$(h "$Q_HACKED")</dd></dl></div>"
   echo "<div class=\"box\"><table>"
   for c in "${CATS[@]}"; do l=$(cat_level "$c"); echo "<tr><td>$c</td><td><span class=\"tag ${LEVEL_CLASS[$l]}\">${LEVEL_NAME[$l]}</span></td></tr>"; done
-  echo "</table></div><h2>需要处理的问题</h2>"
+  echo "</table></div><h2>最近成功登录的 IP（$DAYS 天内，共 $LOGIN_IPS 个）</h2>"
+  if [ "$LOGIN_IPS" -eq 0 ]; then echo "<div class=\"box\">没有找到成功登录记录。</div>"
+  else
+    echo "<div class=\"box scroll\"><table class=\"login\"><tr><th>IP</th><th>最近登录</th><th>次数</th><th>用户</th><th>方式</th><th>备注</th></tr>"
+    while IFS=$'\t' read -r ip cnt users methods first last fails online; do
+      echo "<tr><td><b>$(h "$ip")</b></td><td>$(h "$last")</td><td>$cnt</td><td>$(h "$users")</td><td>$(h "$methods")</td><td>$(login_note "$ip" "$fails" "$online")</td></tr>"
+    done < <(head -n "$LOGIN_MAX" "$TMP/logins")
+    echo "</table></div><p class=\"meta\">"
+    [ "$LOGIN_IPS" -gt "$LOGIN_MAX" ] && echo "仅显示最近的 $LOGIN_MAX 个 IP。"
+    echo "数据来源：$LOGIN_SRC。$LOGIN_HINT</p>"
+  fi
+  echo "<h2>需要处理的问题</h2>"
   [ $((N4 + N3 + N2 + N1)) -eq 0 ] && echo "<div class=\"box\">没有需要处理的问题。</div>"
   for l in 4 3 2 1; do
     for i in "${!F_LEVEL[@]}"; do
@@ -1074,7 +1132,7 @@ case "$PKG" in
 esac
 check_known_cve; check_kernel
 step "分析最近 $DAYS 天的登录日志"; check_ssh_attack
-step "检查入侵痕迹";            check_persistence; check_processes; check_connections; check_files; check_webshell
+step "检查入侵痕迹";            check_persistence; check_processes; check_connections; check_logins; check_files; check_webshell
 step "检查账户与系统加固";      check_accounts; check_sysctl
 step "生成报告"
 
@@ -1087,6 +1145,7 @@ if [ "$QUIET" -eq 1 ]; then
   echo "结论：$OVERALL_TEXT（严重 $N4，高危 $N3，中危 $N2，低危 $N1）"
   echo "是否遭到攻击：$Q_ATTACK"
   echo "是否已被入侵：$Q_HACKED"
+  echo "最近成功登录的 IP：$LOGIN_IPS 个$([ "$LOGIN_IPS" -gt 0 ] && printf '（%s）' "$(head -5 "$TMP/logins" | cut -f1 | paste -sd ' ')")"
 else
   echo; colorize < "$TMP/summary.txt"
 fi
